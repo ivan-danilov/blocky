@@ -12,7 +12,6 @@ import (
 
 	"github.com/0xERR0R/blocky/model"
 
-	"github.com/miekg/dns"
 	"github.com/pires/go-proxyproto"
 )
 
@@ -130,113 +129,64 @@ func sameFamily(a, b net.IP) bool {
 	return (a.To4() != nil) == (b.To4() != nil)
 }
 
-// exchangeTCP opens one TCP connection to addr, writes the v2 stream header,
-// performs a single length-framed DNS exchange, and closes it: a proxy-enabled
-// upstream is queried over TCP only, and one query per connection keeps each
-// header honest — every header names the client of the query its own
-// connection carries.
-func (p upstreamProxyHeader) exchangeTCP(
-	ctx context.Context, msg *dns.Msg, addr string, request *model.Request,
-) (*dns.Msg, time.Duration, error) {
-	dialer := net.Dialer{}
-
-	conn, err := dialer.DialContext(ctx, "tcp", addr)
-	if err != nil {
-		return nil, 0, err
-	}
-
-	defer conn.Close()
-
-	header, err := streamHeader(conn, request.ClientIP, request.ClientPort)
-	if err != nil {
-		return nil, 0, err
-	}
-
-	if err := writeStreamHeader(ctx, conn, header); err != nil {
-		return nil, 0, fmt.Errorf("can't write PROXY v2 header: %w", err)
-	}
-
-	if deadline, ok := ctx.Deadline(); ok {
-		if err := conn.SetDeadline(deadline); err != nil {
-			return nil, 0, err
+// postDial returns the hook the shared TCP exchange seam runs on a
+// just-dialed connection before its first query byte: write the v2 stream
+// header naming this request's client. One query per connection keeps each
+// header honest — every connection carries only the query its header names.
+func (p upstreamProxyHeader) postDial(request *model.Request) func(context.Context, net.Conn) error {
+	return func(ctx context.Context, conn net.Conn) error {
+		header, err := streamHeader(conn, request.ClientIP, request.ClientPort)
+		if err != nil {
+			return err
 		}
+
+		if err := writeStreamHeader(ctx, conn, header); err != nil {
+			return fmt.Errorf("can't write PROXY v2 header: %w", err)
+		}
+
+		return nil
 	}
-
-	packed, err := msg.Pack()
-	if err != nil {
-		return nil, 0, err
-	}
-
-	// the frame holds the length in 16 bits, and Pack does not bound the message
-	// itself: an EDNS option can push it over, and the frame would name a wrapped
-	// length while the write sends everything
-	if len(packed) > dns.MaxMsgSize {
-		return nil, 0, fmt.Errorf("message of %d bytes exceeds the DNS maximum of %d", len(packed), dns.MaxMsgSize)
-	}
-
-	query := make([]byte, 2+len(packed))
-	binary.BigEndian.PutUint16(query, uint16(len(packed))) //nolint:gosec // bounded by the check above
-	copy(query[2:], packed)
-
-	start := time.Now()
-
-	if _, err := conn.Write(query); err != nil {
-		return nil, 0, err
-	}
-
-	reply, err := readFramedListen(conn)
-	if err != nil {
-		return nil, 0, err
-	}
-
-	response := new(dns.Msg)
-	if err := response.Unpack(reply); err != nil {
-		return nil, 0, fmt.Errorf("can't unpack message: %w", err)
-	}
-
-	return response, time.Since(start), nil
 }
 
-// readFramedListen reads one 2-byte-length-prefixed DNS message. A server
-// that acts on the v2 header we sent may or may not echo it back on the
-// reply; when the reply starts with a v2 header, the header is discarded and
-// the DNS frame behind it is returned. A bare frame reads exactly as before.
-func readFramedListen(conn net.Conn) ([]byte, error) {
-	r := bufio.NewReader(conn)
+// echoStripper wraps a connection whose query carried a v2 header: a server
+// that acts on the header may or may not echo it back on the reply; when the
+// reply starts with the v2 signature the header is discarded once and the DNS
+// frame behind it reads as if it had been alone (detection mirrors what
+// streamHeader writes: whatever the upstream saw from us is what an echoing
+// upstream puts back). The seam hands the wrapped conn to dns.Client, whose
+// length framing, ID matching and timeout watching then see a plain stream.
+func echoStripper(conn net.Conn) net.Conn {
+	return &proxyEchoConn{Conn: conn, r: bufio.NewReader(conn)}
+}
 
-	// The v2 fixed signature, taken from the same library constant that
-	// streamHeader writes — whatever the upstream saw from us is what an
-	// echoing upstream puts back. (Note: the constant ends 0x0A while the
-	// spec table ends 0x0D; keep detection and writing byte-consistent.)
-	//
-	// A bare DNS frame is at least 2+12 bytes and a v2 header at least 16,
-	// so the first 12 bytes of any well-formed reply arrive together. Peek
-	// buffers those (plus whatever came in the same segment) without
-	// consuming them; the reads below take them from the buffer first and
-	// only fetch the remainder from the conn. The conn deadline set by
-	// exchangeTCP bounds every read here.
-	head, err := r.Peek(len(proxyproto.SIGV2))
-	if err != nil {
-		return nil, err
-	}
+type proxyEchoConn struct {
+	net.Conn
 
-	if bytes.Equal(head, proxyproto.SIGV2) {
-		if err := discardProxyV2Header(r); err != nil {
-			return nil, err
+	r       *bufio.Reader
+	checked bool
+}
+
+func (c *proxyEchoConn) Read(p []byte) (int, error) {
+	if !c.checked {
+		c.checked = true
+
+		// A bare DNS frame is at least 14 bytes and a v2 header at least 16,
+		// so the 12 signature bytes of any well-formed reply arrive together;
+		// Peek takes them without consuming, and the conn deadline bounds the
+		// read.
+		head, err := c.r.Peek(len(proxyproto.SIGV2))
+		if err != nil {
+			return 0, err
+		}
+
+		if bytes.Equal(head, proxyproto.SIGV2) {
+			if err := discardProxyV2Header(c.r); err != nil {
+				return 0, err
+			}
 		}
 	}
 
-	frame := make([]byte, 2)
-	if _, err := io.ReadFull(r, frame); err != nil {
-		return nil, err
-	}
-
-	msg := make([]byte, binary.BigEndian.Uint16(frame))
-	if _, err := io.ReadFull(r, msg); err != nil {
-		return nil, err
-	}
-
-	return msg, nil
+	return c.r.Read(p)
 }
 
 // discardProxyV2Header consumes an echoed v2 header from r: the 12 signature

@@ -523,10 +523,51 @@ func (r *dnsUpstreamClient) callExternal(
 	// BIND 9.20: PROXY-tagged UDP is silent in every header form), so a UDP
 	// attempt could only burn the deadline and starve the fallback.
 	if r.proxy != nil {
-		return r.proxy.exchangeTCP(ctx, msg, upstreamURL, request)
+		return r.exchangeTCPWithPostDial(ctx, msg, upstreamURL, r.proxy.postDial(request))
 	}
 
 	return r.exchangeUDPWithTCPFallback(ctx, msg, upstreamURL)
+}
+
+// exchangeTCPWithPostDial is the one TCP exchange path of the plain client:
+// it opens a fresh connection, runs postDial on it before the first query
+// byte when set — the seam a PROXY v2 header rides (see proxy_upstream.go) —
+// and delegates the exchange itself to dns.Client, so length framing, ID
+// matching and timeout watching stay in one implementation. A plain TCP leg
+// passes nil and behaves exactly as a direct tcpClient.ExchangeContext call;
+// an upstream that saw our header may echo one back, so the exchange reads
+// through the echo-stripping wrapper. The 16-bit TCP frame bounds the packed
+// message: an EDNS option can push it over, and Pack would see nothing wrong.
+// DoT keeps its own pooled/TLS path; this serves the plain tcp+udp client.
+func (r *dnsUpstreamClient) exchangeTCPWithPostDial(
+	ctx context.Context, msg *dns.Msg, upstreamURL string,
+	postDial func(context.Context, net.Conn) error,
+) (*dns.Msg, time.Duration, error) {
+	if packed, err := msg.Pack(); err != nil {
+		return nil, 0, err
+	} else if len(packed) > dns.MaxMsgSize {
+		return nil, 0, fmt.Errorf("message of %d bytes exceeds the DNS maximum of %d",
+			len(packed), dns.MaxMsgSize)
+	}
+
+	dialer := net.Dialer{}
+
+	conn, err := dialer.DialContext(ctx, "tcp", upstreamURL)
+	if err != nil {
+		return nil, 0, err
+	}
+
+	defer conn.Close()
+
+	if postDial != nil {
+		if err := postDial(ctx, conn); err != nil {
+			return nil, 0, err
+		}
+
+		conn = echoStripper(conn)
+	}
+
+	return r.tcpClient.ExchangeWithConnContext(ctx, msg, &dns.Conn{Conn: conn})
 }
 
 // exchangeUDPWithTCPFallback queries the upstream over UDP first and only re-queries over TCP when
@@ -551,7 +592,7 @@ func (r *dnsUpstreamClient) exchangeUDPWithTCPFallback(
 		// Hard UDP failure (timeout, network error): re-ask over TCP, which may still work
 		// on networks where UDP/53 is blocked or dropped. On TCP failure, return the UDP result —
 		// it's the primary transport, so its error is the more representative one.
-		tcpResp, tcpRTT, tcpErr := r.tcpClient.ExchangeContext(ctx, msg, upstreamURL)
+		tcpResp, tcpRTT, tcpErr := r.exchangeTCPWithPostDial(ctx, msg, upstreamURL, nil)
 		if tcpErr != nil {
 			return resp, rtt, err
 		}
@@ -561,7 +602,7 @@ func (r *dnsUpstreamClient) exchangeUDPWithTCPFallback(
 	case !isReplyTo(msg, resp):
 		// This comes before the TC bit and the RCODE are read: a UDP message under another question
 		// can't be trusted at all. It must not be returned: a TCP failure here fails the exchange.
-		tcpResp, tcpRTT, tcpErr := r.tcpClient.ExchangeContext(ctx, msg, upstreamURL)
+		tcpResp, tcpRTT, tcpErr := r.exchangeTCPWithPostDial(ctx, msg, upstreamURL, nil)
 		if tcpErr != nil {
 			return nil, 0, fmt.Errorf(
 				"UDP response question section doesn't match the request and TCP fallback failed: %w", tcpErr,
@@ -574,7 +615,7 @@ func (r *dnsUpstreamClient) exchangeUDPWithTCPFallback(
 		// Re-ask over TCP, which has no size limit, with the original request. If TCP gives no reply,
 		// or a message that is not the reply to the request, the truncated UDP answer is kept: the
 		// downstream `Server` sets the TC bit if it is too big for the client's transport.
-		tcpResp, tcpRTT, tcpErr := r.tcpClient.ExchangeContext(ctx, msg, upstreamURL)
+		tcpResp, tcpRTT, tcpErr := r.exchangeTCPWithPostDial(ctx, msg, upstreamURL, nil)
 		if tcpErr == nil && isReplyTo(msg, tcpResp) {
 			resp, rtt = tcpResp, tcpRTT
 		}
@@ -582,7 +623,7 @@ func (r *dnsUpstreamClient) exchangeUDPWithTCPFallback(
 	case resp.Rcode == dns.RcodeServerFailure:
 		// The upstream failed over UDP: re-ask over TCP, as a server may fail over one transport
 		// only. That is particular to SERVFAIL. If TCP gives no reply, the UDP SERVFAIL is returned.
-		tcpResp, tcpRTT, tcpErr := r.tcpClient.ExchangeContext(ctx, msg, upstreamURL)
+		tcpResp, tcpRTT, tcpErr := r.exchangeTCPWithPostDial(ctx, msg, upstreamURL, nil)
 		if tcpErr == nil && isReplyTo(msg, tcpResp) {
 			resp, rtt = tcpResp, tcpRTT
 		}

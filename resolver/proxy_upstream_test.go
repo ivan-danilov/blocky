@@ -180,6 +180,7 @@ var _ = Describe("PROXY protocol v2 toward upstreams", Label("proxyProtocol"), f
 		}
 
 		It("refuses a message that does not fit into the frame", func() {
+			cfg := buildCfg(mock)
 			big := util.NewMsgWithQuestion("example.com.", dns.Type(dns.TypeA))
 			big.SetEdns0(4096, false)
 			// a private EDNS option can push the packed message past the frame
@@ -192,7 +193,9 @@ var _ = Describe("PROXY protocol v2 toward upstreams", Label("proxyProtocol"), f
 			Expect(len(packed)).Should(BeNumerically(">", dns.MaxMsgSize),
 				"the probe message must overflow the 16-bit frame length")
 
-			_, _, err = upstreamProxyHeader{}.exchangeTCP(ctx, big, mock.address(), queryRequest())
+			client := createUpstreamClient(cfg).(*dnsUpstreamClient)
+			_, _, err = client.exchangeTCPWithPostDial(ctx, big, mock.address(),
+				client.proxy.postDial(queryRequest()))
 			Expect(err).Should(MatchError(ContainSubstring("exceeds the DNS maximum")))
 		})
 
