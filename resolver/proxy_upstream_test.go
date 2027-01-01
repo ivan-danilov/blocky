@@ -192,7 +192,8 @@ var _ = Describe("PROXY protocol v2 toward upstreams", Label("proxyProtocol"), f
 			Expect(len(packed)).Should(BeNumerically(">", dns.MaxMsgSize),
 				"the probe message must overflow the 16-bit frame length")
 
-			_, _, err = upstreamProxyHeader{}.exchangeTCP(ctx, big, mock.address(), queryRequest())
+			_, _, err = upstreamProxyHeader{client: &dns.Client{Net: "tcp"}}.
+				exchangeTCP(ctx, big, mock.address(), queryRequest())
 			Expect(err).Should(MatchError(ContainSubstring("exceeds the DNS maximum")))
 		})
 

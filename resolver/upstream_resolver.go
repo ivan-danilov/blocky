@@ -265,7 +265,7 @@ func createUpstreamClient(cfg upstreamConfig) upstreamClient {
 			},
 		}
 		if cfg.ProxyProtocol != "" {
-			client.proxy = &upstreamProxyHeader{}
+			client.proxy = &upstreamProxyHeader{client: &dns.Client{Net: transportTCP}}
 		}
 
 		return client
